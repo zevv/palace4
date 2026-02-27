@@ -1,0 +1,11 @@
+# Palace configuration
+# Globs are resolved relative to CWD (the project root)
+
+lenses:
+  spec:
+    - "*.md"
+    - doc/**/*.md
+  impl:
+    - lib/**/*.ex
+  test:
+    - test/**/*.exs

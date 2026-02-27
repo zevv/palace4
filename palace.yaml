@@ -1,0 +1,16 @@
+# Palace v4 project configuration
+#
+# Defines the host project's file layout and truth lenses.
+# Globs are resolved relative to the host project root.
+
+project_root: ..
+
+lenses:
+  spec:
+    - doc/design/**/*.md
+  impl:
+    - lib/**/*.ex
+    - lib/**/*.exs
+    - assets/js/**/*.js
+  contract:
+    - priv/contract/**/*.yaml
