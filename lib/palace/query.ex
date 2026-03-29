@@ -38,7 +38,11 @@ defmodule Palace.Query do
 
     scored =
       index.puffs
-      |> Enum.map(fn puff -> {puff, score(puff, terms)} end)
+      |> Enum.map(fn puff ->
+        base = score(puff, terms)
+        parent_boost = if Map.has_key?(index.by_parent, puff.id), do: 5, else: 0
+        {puff, base + parent_boost}
+      end)
       |> Enum.filter(fn {_puff, score} -> score >= 3 end)
       |> Enum.sort_by(fn {puff, score} -> {-score, resolution_rank(puff)} end)
 

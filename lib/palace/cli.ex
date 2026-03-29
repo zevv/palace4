@@ -17,6 +17,8 @@ defmodule Palace.CLI do
     palace status                      coverage and work priorities
     palace source <path>[:<from>-<to>] read a source file (keeper)
     palace ingest                      submit a puff from stdin (keeper)
+    palace which <path>[:<line>]        which puffs cover this file/line
+    palace tree                        browse the puff hierarchy
     palace dot                         emit DOT graph of puff hierarchy
     palace init                        initialize .palace/ in current directory
     palace keep                        run the keeper agent
@@ -28,6 +30,10 @@ defmodule Palace.CLI do
   """
 
   def main([]) do
+    IO.puts(@usage)
+  end
+
+  def main(["--help"]) do
     IO.puts(@usage)
   end
 
@@ -44,6 +50,10 @@ defmodule Palace.CLI do
   end
 
   defp run_segment([]), do: :ok
+
+  defp run_segment(["--help"]) do
+    IO.puts(@usage)
+  end
 
   defp run_segment([command | args]) do
     case command do
@@ -71,6 +81,15 @@ defmodule Palace.CLI do
       "ingest" ->
         cmd_ingest(args)
 
+      "which" ->
+        cmd_which(args)
+
+      "tree" ->
+        cmd_tree(args)
+
+      "glossary" ->
+        IO.write(Palace.Glossary.render(Palace.index()))
+
       "dot" ->
         cmd_dot(args)
 
@@ -78,10 +97,7 @@ defmodule Palace.CLI do
         cmd_init(args)
 
       "keep" ->
-        IO.puts(
-          :stderr,
-          "keep must be run via the palace wrapper script, not the escript directly"
-        )
+        cmd_keep(args)
 
       other ->
         IO.puts(:stderr, "Unknown command: #{other}")
@@ -103,12 +119,17 @@ defmodule Palace.CLI do
       index = Palace.index()
       session_id = Keyword.get(opts, :session)
 
-      exclude =
+      {exclude, new_session?} =
         if session_id do
-          Palace.Trace.load_session(session_id)
+          loaded = Palace.Trace.load_session(session_id)
+          {loaded, MapSet.size(loaded) == 0}
         else
-          MapSet.new()
+          {MapSet.new(), false}
         end
+
+      if new_session? do
+        IO.puts("new session — run palace tree to orient\n")
+      end
 
       lookup_opts = [
         limit: Keyword.get(opts, :limit, 10),
@@ -122,6 +143,7 @@ defmodule Palace.CLI do
 
       if result.matches == [] and result.ancestors == [] do
         IO.puts("(no matches for: #{Enum.join(terms, ", ")})")
+        IO.puts("\nleave a review: palace review #{qid} --note \"your feedback\"")
       else
         n_matches = length(result.matches)
         n_related = length(result.related)
@@ -148,7 +170,9 @@ defmodule Palace.CLI do
           IO.puts(Palace.format_compact(result))
         end
 
-        IO.puts("\nresults not useful? palace review #{qid} --note \"what was wrong\"")
+        if result.matches == [] do
+          IO.puts("\nleave a review: palace review #{qid} --note \"your feedback\"")
+        end
       end
     end
   end
@@ -332,8 +356,16 @@ defmodule Palace.CLI do
         0.0
       end
 
+    by_model = Enum.frequencies_by(index.puffs, fn p -> p.model || "unknown" end)
+
+    model_str =
+      by_model
+      |> Enum.sort_by(&elem(&1, 1), :desc)
+      |> Enum.map_join("  ", fn {m, c} -> "#{m}: #{c}" end)
+
     IO.puts("Palace v4: #{total} puffs, #{with_gap} with gaps, #{avg_lenses} lenses/puff avg")
     IO.puts("Passes: #{pass_str}")
+    IO.puts("Models: #{model_str}")
     IO.puts("")
   end
 
@@ -495,6 +527,108 @@ defmodule Palace.CLI do
     IO.puts("Work suggestions:")
     IO.puts("")
 
+    # Missing puffs: referenced as parent/relates but don't exist
+    missing_ids =
+      index.puffs
+      |> Enum.flat_map(fn puff -> puff.parents ++ puff.relates end)
+      |> Enum.reject(&Map.has_key?(index.by_id, &1))
+      |> Enum.frequencies()
+      |> Enum.sort_by(fn {_, count} -> -count end)
+
+    if missing_ids != [] do
+      IO.puts("  Missing puffs (referenced but don't exist, build these first):")
+
+      Enum.each(missing_ids, fn {id, count} ->
+        IO.puts("    #{id} (referenced #{count}x)")
+      end)
+
+      IO.puts("")
+    end
+
+    # Stale puffs: source files changed after puff was written
+    stale =
+      index.puffs
+      |> Enum.map(fn puff ->
+        puff_mtime = puff_file_mtime(puff)
+        source_paths = Palace.Puff.all_source_paths(puff)
+
+        changed =
+          source_paths
+          |> Enum.filter(fn rel ->
+            abs = Path.join(config.project_root, rel)
+
+            case File.stat(abs) do
+              {:ok, %{mtime: mtime}} ->
+                src_mtime = NaiveDateTime.from_erl!(mtime)
+                NaiveDateTime.compare(src_mtime, puff_mtime) == :gt
+
+              _ ->
+                false
+            end
+          end)
+
+        newest_source =
+          source_paths
+          |> Enum.flat_map(fn rel ->
+            abs = Path.join(config.project_root, rel)
+
+            case File.stat(abs) do
+              {:ok, %{mtime: mtime}} -> [NaiveDateTime.from_erl!(mtime)]
+              _ -> []
+            end
+          end)
+          |> Enum.max(fn -> ~N[1970-01-01 00:00:00] end)
+
+        {puff, changed, newest_source}
+      end)
+      |> Enum.reject(fn {_, changed, _} -> changed == [] end)
+      |> Enum.sort_by(fn {_, _, newest} -> newest end, {:desc, NaiveDateTime})
+
+    if stale != [] do
+      IO.puts("  Stale puffs (source changed after indexing, re-index first):")
+
+      stale
+      |> Enum.take(15)
+      |> Enum.each(fn {puff, changed, _} ->
+        IO.puts("    #{puff.id} — #{length(changed)} file(s) changed")
+      end)
+
+      if length(stale) > 15, do: IO.puts("    ... and #{length(stale) - 15} more")
+      IO.puts("")
+    end
+
+    # Dangling references: puffs referencing source files that no longer exist
+    dangling =
+      index.puffs
+      |> Enum.map(fn puff ->
+        source_paths = Palace.Puff.all_source_paths(puff)
+
+        missing =
+          source_paths
+          |> Enum.reject(fn rel ->
+            abs = Path.join(config.project_root, rel)
+            File.exists?(abs)
+          end)
+
+        {puff, missing}
+      end)
+      |> Enum.reject(fn {_, missing} -> missing == [] end)
+      |> Enum.sort_by(fn {_, missing} -> -length(missing) end)
+
+    if dangling != [] do
+      total = Enum.reduce(dangling, 0, fn {_, m}, acc -> acc + length(m) end)
+      IO.puts("  Dangling references (#{total} source files no longer exist):")
+
+      dangling
+      |> Enum.take(15)
+      |> Enum.each(fn {puff, missing} ->
+        IO.puts("    #{puff.id} — #{Enum.join(missing, ", ")}")
+      end)
+
+      if length(dangling) > 15, do: IO.puts("    ... and #{length(dangling) - 15} more")
+      IO.puts("")
+    end
+
     stubs = Enum.filter(index.puffs, &Palace.Puff.stub?(&1, @stub_threshold))
 
     if stubs != [] do
@@ -542,17 +676,18 @@ defmodule Palace.CLI do
         |> Enum.map(fn path ->
           abs = Path.join(config.project_root, path)
           lines = status_file_lines(abs)
-          {path, lens, lines}
+          mtime = status_file_mtime(abs)
+          {path, lens, lines, mtime}
         end)
       end)
-      |> Enum.sort_by(fn {_, _, lines} -> -lines end)
+      |> Enum.sort_by(fn {_, _, _, mtime} -> mtime end, {:desc, NaiveDateTime})
 
     if uncovered != [] do
-      IO.puts("  Uncovered files (#{length(uncovered)} files, largest first):")
+      IO.puts("  Uncovered files (#{length(uncovered)} files, most recent first):")
 
       uncovered
       |> Enum.take(15)
-      |> Enum.each(fn {path, lens, lines} ->
+      |> Enum.each(fn {path, lens, lines, _mtime} ->
         IO.puts("    #{String.pad_trailing(Integer.to_string(lines), 5)} #{lens}  #{path}")
       end)
 
@@ -587,6 +722,18 @@ defmodule Palace.CLI do
       {:ok, content} -> length(String.split(content, "\n"))
       _ -> 0
     end
+  end
+
+  defp status_file_mtime(abs_path) do
+    case File.stat(abs_path) do
+      {:ok, %{mtime: mtime}} -> NaiveDateTime.from_erl!(mtime)
+      _ -> ~N[1970-01-01 00:00:00]
+    end
+  end
+
+  defp puff_file_mtime(puff) do
+    path = Path.join(Palace.puffs_dir(), Palace.Puff.filename(puff))
+    status_file_mtime(path)
   end
 
   # -- source --
@@ -662,10 +809,22 @@ defmodule Palace.CLI do
     if errors != [] do
       Enum.each(errors, &IO.puts(:stderr, "  error: #{&1}"))
       IO.puts(:stderr, "Puff rejected.")
+      Palace.Trace.log_reject(Palace.Puff.filename(puff), errors)
     else
       filename = Palace.Puff.filename(puff)
       path = Path.join(Palace.puffs_dir(), filename)
       File.mkdir_p!(Palace.puffs_dir())
+
+      # Archive existing puff to history/ before overwriting
+      if File.exists?(path) do
+        history_dir = Path.join(Palace.puffs_dir(), "history")
+        File.mkdir_p!(history_dir)
+        version = next_history_version(history_dir, puff.id)
+        history_path = Path.join(history_dir, "#{puff.id}.#{version}.puff")
+        File.rename!(path, history_path)
+        IO.puts("archived #{filename} → history/#{puff.id}.#{version}.puff")
+      end
+
       File.write!(path, Palace.Puff.to_string(puff))
 
       Palace.Trace.log_ingest(filename, puff.concepts)
@@ -674,12 +833,28 @@ defmodule Palace.CLI do
     end
   end
 
+  defp next_history_version(history_dir, id) do
+    history_dir
+    |> File.ls!()
+    |> Enum.filter(&String.starts_with?(&1, "#{id}."))
+    |> Enum.map(fn name ->
+      case Regex.run(~r/\.(\d+)\.puff$/, name) do
+        [_, n] -> String.to_integer(n)
+        _ -> 0
+      end
+    end)
+    |> Enum.max(fn -> 0 end)
+    |> Kernel.+(1)
+  end
+
   defp ingest_validate(puff) do
     []
     |> ingest_check(is_nil(puff.id) or puff.id == "", "no id")
     |> ingest_check(is_nil(puff.subject) or puff.subject == "", "no subject")
     |> ingest_check(puff.concepts == [], "no concepts")
     |> ingest_check(puff.pass < 1, "pass must be >= 1")
+    |> ingest_check(is_nil(puff.model) or puff.model == "", "no model (required for provenance)")
+    |> ingest_check_model_honesty(puff)
     |> ingest_check(
       map_size(puff.lenses) == 0,
       "no lenses (need at least one of: spec, impl, contract)"
@@ -747,8 +922,141 @@ defmodule Palace.CLI do
     end
   end
 
+  defp ingest_check_model_honesty(errors, puff) do
+    case System.get_env("PALACE_KEEPER_MODEL") do
+      nil ->
+        # Not running under palace keep — skip check
+        errors
+
+      expected when expected == puff.model ->
+        errors
+
+      expected ->
+        [
+          "model field says '#{puff.model}' but you are '#{expected}'. " <>
+            "Do not copy headers from other puffs. Set model: to YOUR model identifier."
+          | errors
+        ]
+    end
+  end
+
   defp ingest_check(errors, true, msg), do: [msg | errors]
   defp ingest_check(errors, false, _msg), do: errors
+
+  # -- dot --
+
+  # -- which --
+
+  defp cmd_which([]) do
+    IO.puts(:stderr, "Usage: palace which <path>[:<line>]")
+  end
+
+  defp cmd_which([spec | _]) do
+    {path, line} = parse_which_spec(spec)
+    index = Palace.index()
+
+    matches =
+      index.puffs
+      |> Enum.filter(fn puff ->
+        Palace.Puff.all_sources(puff)
+        |> Enum.any?(fn src -> source_covers?(src, path, line) end)
+      end)
+      |> Enum.sort_by(& &1.id)
+
+    if matches == [] do
+      IO.puts("(no puffs cover #{spec})")
+    else
+      Enum.each(matches, fn puff ->
+        sources =
+          Palace.Puff.all_sources(puff)
+          |> Enum.filter(fn src -> source_covers?(src, path, line) end)
+          |> Enum.join(", ")
+
+        IO.puts("#{puff.id} — #{puff.subject}")
+        IO.puts("  #{sources}")
+      end)
+    end
+  end
+
+  defp parse_which_spec(spec) do
+    case Regex.run(~r/^(.+):(\d+)$/, spec) do
+      [_, path, line] -> {path, String.to_integer(line)}
+      _ -> {spec, nil}
+    end
+  end
+
+  defp source_covers?(src, query_path, query_line) do
+    # Extract path and optional range from source like "lib/foo.ex:10-50"
+    {src_path, src_from, src_to} = parse_source_range(src)
+
+    path_matches?(src_path, query_path) and line_in_range?(query_line, src_from, src_to)
+  end
+
+  defp parse_source_range(src) do
+    case Regex.run(~r/^(.+):(\d+)-(\d+)/, src) do
+      [_, path, from, to] ->
+        {path, String.to_integer(from), String.to_integer(to)}
+
+      _ ->
+        # No range — covers entire file
+        bare = src |> String.split(":") |> hd()
+        {bare, nil, nil}
+    end
+  end
+
+  defp path_matches?(src_path, query_path) do
+    # Match if src_path ends with query_path (allows partial paths)
+    src_path == query_path or String.ends_with?(src_path, "/" <> query_path)
+  end
+
+  defp line_in_range?(nil, _from, _to), do: true
+  defp line_in_range?(_line, nil, nil), do: true
+  defp line_in_range?(line, from, to), do: line >= from and line <= to
+
+  # -- tree --
+
+  defp cmd_tree(_args) do
+    index = Palace.index()
+
+    # Primary parent = first in list; puff appears under primary only
+    primary = Map.new(index.puffs, fn puff -> {puff.id, List.first(puff.parents)} end)
+
+    roots =
+      index.puffs
+      |> Enum.filter(&(&1.parents == []))
+      |> Enum.sort_by(& &1.id)
+
+    if roots == [] do
+      IO.puts("(no puffs)")
+    else
+      Enum.each(roots, &print_tree_node(&1, index, primary, ""))
+    end
+  end
+
+  defp print_tree_node(puff, index, primary, prefix) do
+    # Only children whose primary parent is this puff
+    children =
+      Map.get(index.by_parent, puff.id, [])
+      |> Enum.filter(fn child -> Map.get(primary, child.id) == puff.id end)
+
+    n_children = length(children)
+    child_hint = if n_children > 0, do: " (#{n_children})", else: ""
+    lens_keys = puff.lenses |> Map.keys() |> Enum.sort() |> Enum.join(",")
+    lens_hint = if lens_keys != "", do: " [#{lens_keys}]", else: ""
+    gap_hint = if puff.conflicts > 0 or puff.missing > 0, do: " !", else: ""
+
+    also =
+      case Enum.drop(puff.parents, 1) do
+        [] -> ""
+        others -> " → also: #{Enum.join(others, ", ")}"
+      end
+
+    IO.puts("#{prefix}#{puff.id} — #{puff.subject}#{child_hint}#{lens_hint}#{gap_hint}#{also}")
+
+    children
+    |> Enum.sort_by(& &1.id)
+    |> Enum.each(&print_tree_node(&1, index, primary, prefix <> "  "))
+  end
 
   # -- dot --
 
@@ -808,7 +1116,8 @@ defmodule Palace.CLI do
       if(puff.conflicts > 0, do: "C:#{puff.conflicts}"),
       if(puff.missing > 0, do: "M:#{puff.missing}"),
       "L:#{map_size(puff.lenses)}",
-      "P:#{puff.pass}"
+      "P:#{puff.pass}",
+      if(puff.model, do: puff.model)
     ]
     |> Enum.reject(&is_nil/1)
     |> Enum.join(" ")
@@ -836,6 +1145,58 @@ defmodule Palace.CLI do
     case Map.get(index.by_id, id) do
       nil -> 0
       puff -> map_size(puff.lenses)
+    end
+  end
+
+  # -- keep --
+
+  @default_keeper_model "anthropic/claude-haiku-4-5"
+  @default_idle_timeout 120
+
+  defp cmd_keep(_args) do
+    keeper_config = load_keeper_config()
+    model = keeper_config[:model] || @default_keeper_model
+    idle_timeout = keeper_config[:idle_timeout] || @default_idle_timeout
+
+    IO.puts("keeper: model=#{model} idle_timeout=#{idle_timeout}s")
+
+    keep_loop(model, idle_timeout)
+  end
+
+  defp keep_loop(model, idle_timeout) do
+    timestamp = DateTime.utc_now() |> DateTime.to_iso8601()
+    Palace.Trace.log_restart(model)
+    IO.puts("\n--- keeper restart #{timestamp} ---")
+
+    args = ["--agent", "keeper", "--model", model, "run", "."]
+    IO.puts("running: opencode #{Enum.join(args, " ")}")
+
+    # Inherit stdio directly — no pipe buffering, raw output to terminal
+    {_, exit_code} =
+      System.cmd("/usr/local/bin/opencode", args,
+        into: IO.stream(:stdio, :line),
+        stderr_to_stdout: true
+      )
+
+    IO.puts("keeper exited with status #{exit_code}")
+    Process.sleep(2_000)
+    keep_loop(model, idle_timeout)
+  end
+
+  defp load_keeper_config do
+    config_path = Path.join(Palace.palace_dir(), "config.yaml")
+
+    case YamlElixir.read_from_file(config_path) do
+      {:ok, data} ->
+        keeper = data["keeper"] || %{}
+
+        [
+          model: keeper["model"],
+          idle_timeout: keeper["idle_timeout"]
+        ]
+
+      _ ->
+        []
     end
   end
 

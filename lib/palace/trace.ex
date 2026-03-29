@@ -46,6 +46,15 @@ defmodule Palace.Trace do
     write("INGEST #{filename} concepts=#{Enum.join(concepts, ",")}")
   end
 
+  @spec log_reject(String.t(), [String.t()]) :: :ok
+  def log_reject(filename, errors) do
+    reasons = Enum.join(errors, "; ")
+    write("REJECT #{filename} #{reasons}")
+  end
+
+  @spec log_restart(String.t()) :: :ok
+  def log_restart(model), do: write("RESTART model=#{model}")
+
   @spec log_status() :: :ok
   def log_status, do: write("STATUS")
 
@@ -87,6 +96,37 @@ defmodule Palace.Trace do
 
   defp session_path(session_id) do
     Path.join(Palace.log_dir(), "session-#{session_id}.ids")
+  end
+
+  @doc """
+  Returns the set of file paths that have been read via `palace source`
+  in the current trace log. Used by ingest to verify source attributions
+  were actually read, not fabricated.
+  """
+  @spec sourced_paths() :: MapSet.t()
+  def sourced_paths do
+    path = Path.join(Palace.log_dir(), @trace_file)
+
+    case File.read(path) do
+      {:ok, content} ->
+        content
+        |> String.split("\n", trim: true)
+        |> Enum.flat_map(fn line ->
+          case Regex.run(~r/ SOURCE (.+)$/, line) do
+            [_, source_spec] ->
+              # Strip line range: "foo.ex:1-50" → "foo.ex"
+              bare = String.replace(source_spec, ~r/:[\d,\s-]+$/, "")
+              [bare]
+
+            _ ->
+              []
+          end
+        end)
+        |> MapSet.new()
+
+      {:error, _} ->
+        MapSet.new()
+    end
   end
 
   defp write(message), do: write_to(@trace_file, message)

@@ -23,7 +23,26 @@ defmodule Palace do
     Palace.Query.lookup(index, terms, opts)
   end
 
-  def palace_dir, do: Path.join(File.cwd!(), ".palace")
+  def palace_dir do
+    find_palace_dir(File.cwd!())
+  end
+
+  defp find_palace_dir(dir) do
+    candidate = Path.join(dir, ".palace")
+
+    cond do
+      File.dir?(candidate) ->
+        candidate
+
+      dir == "/" ->
+        # Fallback to cwd if no .palace found
+        Path.join(File.cwd!(), ".palace")
+
+      true ->
+        find_palace_dir(Path.dirname(dir))
+    end
+  end
+
   def puffs_dir, do: Path.join(palace_dir(), "puffs")
   def log_dir, do: Path.join(palace_dir(), "log")
 
@@ -174,9 +193,11 @@ defmodule Palace do
     parent_line = parents_line(puff.parents)
     relates_line = relates_line(puff.relates)
 
+    model_part = if puff.model, do: ", model: #{puff.model}", else: ""
+
     """
     === #{puff.subject} ===
-    #{parent_line}#{relates_line}  id: #{puff.id}, pass: #{puff.pass}
+    #{parent_line}#{relates_line}  id: #{puff.id}, pass: #{puff.pass}#{model_part}
       concepts: #{concepts}
 
     #{lens_sections}#{gap_section}#{notes_section}\

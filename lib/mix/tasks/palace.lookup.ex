@@ -28,12 +28,17 @@ defmodule Mix.Tasks.Palace.Lookup do
       session_id = Keyword.get(opts, :session)
 
       # Load already-served IDs if session is active
-      exclude =
+      {exclude, new_session?} =
         if session_id do
-          Palace.Trace.load_session(session_id)
+          loaded = Palace.Trace.load_session(session_id)
+          {loaded, MapSet.size(loaded) == 0}
         else
-          MapSet.new()
+          {MapSet.new(), false}
         end
+
+      if new_session? do
+        Mix.shell().info("new session — run palace tree to orient\n")
+      end
 
       lookup_opts = [
         limit: Keyword.get(opts, :limit, 10),
@@ -47,6 +52,7 @@ defmodule Mix.Tasks.Palace.Lookup do
 
       if result.matches == [] and result.ancestors == [] do
         Mix.shell().info("(no matches for: #{Enum.join(terms, ", ")})")
+        Mix.shell().info("\nleave a review: palace review #{qid} --note \"your feedback\"")
       else
         n_matches = length(result.matches)
         n_related = length(result.related)
@@ -75,7 +81,9 @@ defmodule Mix.Tasks.Palace.Lookup do
           Mix.shell().info(Palace.format_compact(result))
         end
 
-        Mix.shell().info("\nresults not useful? palace review #{qid} --note \"what was wrong\"")
+        if result.matches == [] do
+          Mix.shell().info("\nleave a review: palace review #{qid} --note \"your feedback\"")
+        end
       end
     end
   end

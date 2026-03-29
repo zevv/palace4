@@ -15,6 +15,7 @@ defmodule Palace.Puff do
     :id,
     :subject,
     :pass,
+    :model,
     parents: [],
     relates: [],
     concepts: [],
@@ -35,6 +36,7 @@ defmodule Palace.Puff do
           parents: [String.t()],
           relates: [String.t()],
           pass: non_neg_integer(),
+          model: String.t() | nil,
           concepts: [String.t()],
           lenses: %{String.t() => lens()},
           gap: String.t() | nil,
@@ -109,6 +111,7 @@ defmodule Palace.Puff do
         if(puff.parents != [], do: "parent: #{Enum.join(puff.parents, ", ")}"),
         if(puff.relates != [], do: "relates: #{Enum.join(puff.relates, ", ")}"),
         "pass: #{puff.pass}",
+        if(puff.model, do: "model: #{puff.model}"),
         "concepts: #{Enum.join(puff.concepts, ", ")}"
       ]
       |> Enum.reject(&is_nil/1)
@@ -205,13 +208,16 @@ defmodule Palace.Puff do
   All text across all lenses (for full-text search).
   """
   @spec all_text(t()) :: String.t()
-  def all_text(%__MODULE__{lenses: lenses, gap: gap}) do
+  def all_text(%__MODULE__{lenses: lenses, gap: gap, notes: notes}) do
     lens_text =
       lenses
       |> Map.values()
       |> Enum.map_join("\n", & &1.text)
 
-    if gap, do: lens_text <> "\n" <> gap, else: lens_text
+    parts = [lens_text]
+    parts = if gap, do: parts ++ [gap], else: parts
+    parts = if notes, do: parts ++ [notes], else: parts
+    Enum.join(parts, "\n")
   end
 
   @doc """
@@ -261,6 +267,7 @@ defmodule Palace.Puff do
          parents: parse_parents(fields["parent"]),
          relates: parse_parents(fields["relates"]),
          pass: parse_int(fields["pass"], 1),
+         model: fields["model"],
          concepts: parse_list(fields["concepts"]),
          lenses: lenses,
          gap: gap,

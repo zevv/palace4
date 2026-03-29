@@ -224,7 +224,39 @@ defmodule Mix.Tasks.Palace.Status do
     info("Work suggestions:")
     info("")
 
-    # 1. Stubs to re-index (have the structure but no content)
+    # 1. Dangling references: puffs referencing source files that no longer exist
+    dangling =
+      index.puffs
+      |> Enum.map(fn puff ->
+        source_paths = Palace.Puff.all_source_paths(puff)
+
+        missing =
+          source_paths
+          |> Enum.reject(fn rel ->
+            abs = Path.join(config.project_root, rel)
+            File.exists?(abs)
+          end)
+
+        {puff, missing}
+      end)
+      |> Enum.reject(fn {_, missing} -> missing == [] end)
+      |> Enum.sort_by(fn {_, missing} -> -length(missing) end)
+
+    if dangling != [] do
+      total = Enum.reduce(dangling, 0, fn {_, m}, acc -> acc + length(m) end)
+      info("  Dangling references (#{total} source files no longer exist):")
+
+      dangling
+      |> Enum.take(15)
+      |> Enum.each(fn {puff, missing} ->
+        info("    #{puff.id} — #{Enum.join(missing, ", ")}")
+      end)
+
+      if length(dangling) > 15, do: info("    ... and #{length(dangling) - 15} more")
+      info("")
+    end
+
+    # 2. Stubs to re-index (have the structure but no content)
     stubs = Enum.filter(index.puffs, &Palace.Puff.stub?(&1, @stub_threshold))
 
     if stubs != [] do
@@ -246,7 +278,7 @@ defmodule Mix.Tasks.Palace.Status do
       info("")
     end
 
-    # 2. Missing attributions (have content but no @ paths)
+    # 3. Missing attributions (have content but no @ paths)
     no_sources =
       index.puffs
       |> Enum.reject(&Palace.Puff.stub?(&1, @stub_threshold))
@@ -258,7 +290,7 @@ defmodule Mix.Tasks.Palace.Status do
       info("")
     end
 
-    # 3. Uncovered source files (no puff cites them), largest first
+    # 4. Uncovered source files (no puff cites them), largest first
     manifest = Palace.Config.source_manifest(config)
 
     cited =
