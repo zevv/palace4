@@ -17,6 +17,7 @@ defmodule Palace.CLI do
     palace status                      coverage and work priorities
     palace source <path>[:<from>-<to>] read a source file (keeper)
     palace ingest                      submit a puff from stdin (keeper)
+    palace update <id> <field>          update a single field from stdin
     palace which <path>[:<line>]        which puffs cover this file/line
     palace tree                        browse the puff hierarchy
     palace dot                         emit DOT graph of puff hierarchy
@@ -26,7 +27,7 @@ defmodule Palace.CLI do
   Commands are composable with +:
     palace review q:ab12 --useful 4 --complete 3 --precise 5 --noise 4 + lookup session audit
 
-  See USAGE.md for full documentation.
+  See PALACE.md for full documentation.
   """
 
   def main([]) do
@@ -80,6 +81,9 @@ defmodule Palace.CLI do
 
       "ingest" ->
         cmd_ingest(args)
+
+      "update" ->
+        cmd_update(args)
 
       "which" ->
         cmd_which(args)
@@ -331,6 +335,7 @@ defmodule Palace.CLI do
     status_summary(index)
     status_gaps(index)
     status_quality(index)
+    status_lens_coverage(index)
     status_source_coverage(index, config)
     status_depth(index)
     status_work_suggestions(index, config)
@@ -436,6 +441,22 @@ defmodule Palace.CLI do
     IO.puts("")
   end
 
+  defp status_lens_coverage(index) do
+    total = length(index.puffs)
+
+    IO.puts("Lens coverage:")
+
+    Palace.Puff.known_lenses()
+    |> Enum.each(fn lens ->
+      with_lens = Enum.count(index.puffs, fn puff -> Map.has_key?(puff.lenses, lens) end)
+      pct = if total > 0, do: Float.round(with_lens / total * 100, 0), else: 0.0
+
+      IO.puts("  #{String.pad_trailing(lens, 10)} #{with_lens}/#{total} puffs (#{trunc(pct)}%)")
+    end)
+
+    IO.puts("")
+  end
+
   defp status_source_coverage(index, config) do
     manifest = Palace.Config.source_manifest(config)
 
@@ -446,7 +467,9 @@ defmodule Palace.CLI do
 
     IO.puts("Source coverage:")
 
-    Enum.each(Palace.Puff.known_lenses(), fn lens ->
+    # Only show lenses that have source file globs in config
+    # (flow is synthetic, written by keepers, not sourced from files)
+    Enum.each(Palace.Puff.known_lenses() -- ["flow"], fn lens ->
       files = Map.get(manifest, lens, [])
       total_files = length(files)
       total_lines = status_line_count(files, config.project_root)
@@ -527,6 +550,21 @@ defmodule Palace.CLI do
     IO.puts("Work suggestions:")
     IO.puts("")
 
+    # Build attachment scores: how many puffs reference each puff (as parent or relates)
+    attachment_scores =
+      index.puffs
+      |> Enum.reduce(%{}, fn puff, acc ->
+        # Count children
+        children = length(Map.get(index.by_parent, puff.id, []))
+
+        # Count relates references (reverse lookup)
+        related_by =
+          index.puffs
+          |> Enum.count(fn other -> puff.id in other.relates end)
+
+        Map.put(acc, puff.id, children + related_by)
+      end)
+
     # Missing puffs: referenced as parent/relates but don't exist
     missing_ids =
       index.puffs
@@ -545,55 +583,45 @@ defmodule Palace.CLI do
       IO.puts("")
     end
 
-    # Stale puffs: source files changed after puff was written
-    stale =
+    # Stale sources: files that changed since the puffs covering them were written.
+    # Grouped by file to avoid noise — one changed file may affect many puffs.
+    stale_files =
       index.puffs
-      |> Enum.map(fn puff ->
+      |> Enum.flat_map(fn puff ->
         puff_mtime = puff_file_mtime(puff)
-        source_paths = Palace.Puff.all_source_paths(puff)
 
-        changed =
-          source_paths
-          |> Enum.filter(fn rel ->
-            abs = Path.join(config.project_root, rel)
+        puff
+        |> Palace.Puff.all_source_paths()
+        |> Enum.flat_map(fn rel ->
+          abs = Path.join(config.project_root, rel)
 
-            case File.stat(abs) do
-              {:ok, %{mtime: mtime}} ->
-                src_mtime = NaiveDateTime.from_erl!(mtime)
-                NaiveDateTime.compare(src_mtime, puff_mtime) == :gt
+          case File.stat(abs) do
+            {:ok, %{mtime: mtime}} ->
+              src_mtime = NaiveDateTime.from_erl!(mtime)
 
-              _ ->
-                false
-            end
-          end)
+              if NaiveDateTime.compare(src_mtime, puff_mtime) == :gt,
+                do: [{rel, puff.id}],
+                else: []
 
-        newest_source =
-          source_paths
-          |> Enum.flat_map(fn rel ->
-            abs = Path.join(config.project_root, rel)
-
-            case File.stat(abs) do
-              {:ok, %{mtime: mtime}} -> [NaiveDateTime.from_erl!(mtime)]
-              _ -> []
-            end
-          end)
-          |> Enum.max(fn -> ~N[1970-01-01 00:00:00] end)
-
-        {puff, changed, newest_source}
+            _ ->
+              []
+          end
+        end)
       end)
-      |> Enum.reject(fn {_, changed, _} -> changed == [] end)
-      |> Enum.sort_by(fn {_, _, newest} -> newest end, {:desc, NaiveDateTime})
+      |> Enum.group_by(fn {rel, _} -> rel end, fn {_, id} -> id end)
+      |> Enum.map(fn {rel, ids} -> {rel, Enum.uniq(ids)} end)
+      |> Enum.sort_by(fn {_, ids} -> -length(ids) end)
 
-    if stale != [] do
-      IO.puts("  Stale puffs (source changed after indexing, re-index first):")
+    if stale_files != [] do
+      IO.puts("  Changed files with puff coverage:")
 
-      stale
+      stale_files
       |> Enum.take(15)
-      |> Enum.each(fn {puff, changed, _} ->
-        IO.puts("    #{puff.id} — #{length(changed)} file(s) changed")
+      |> Enum.each(fn {rel, ids} ->
+        IO.puts("    #{rel} — #{length(ids)} puffs")
       end)
 
-      if length(stale) > 15, do: IO.puts("    ... and #{length(stale) - 15} more")
+      if length(stale_files) > 15, do: IO.puts("    ... and #{length(stale_files) - 15} more")
       IO.puts("")
     end
 
@@ -632,17 +660,14 @@ defmodule Palace.CLI do
     stubs = Enum.filter(index.puffs, &Palace.Puff.stub?(&1, @stub_threshold))
 
     if stubs != [] do
-      IO.puts("  Re-index (stubs with no real content, parents first):")
+      IO.puts("  Re-index (stubs with no real content, highest-attachment first):")
 
       stubs
-      |> Enum.sort_by(fn puff ->
-        children = length(Map.get(index.by_parent, puff.id) || [])
-        {-children, puff.id}
-      end)
+      |> Enum.sort_by(fn puff -> -Map.get(attachment_scores, puff.id, 0) end)
       |> Enum.take(15)
       |> Enum.each(fn puff ->
-        children = length(Map.get(index.by_parent, puff.id) || [])
-        suffix = if children > 0, do: " (#{children} children)", else: ""
+        refs = Map.get(attachment_scores, puff.id, 0)
+        suffix = if refs > 0, do: " (#{refs} refs)", else: ""
         IO.puts("    #{puff.id}#{suffix}")
       end)
 
@@ -656,8 +681,52 @@ defmodule Palace.CLI do
       |> Enum.filter(&(Palace.Puff.all_source_paths(&1) == []))
 
     if no_sources != [] do
-      IO.puts("  Add @ attributions (substantive but no source paths):")
-      Enum.each(no_sources, &IO.puts("    #{&1.id}"))
+      IO.puts("  Add @ attributions (substantive but no source paths, highest-attachment first):")
+
+      no_sources
+      |> Enum.sort_by(fn puff -> -Map.get(attachment_scores, puff.id, 0) end)
+      |> Enum.each(fn puff ->
+        refs = Map.get(attachment_scores, puff.id, 0)
+        suffix = if refs > 0, do: " (#{refs} refs)", else: ""
+        IO.puts("    #{puff.id}#{suffix}")
+      end)
+
+      IO.puts("")
+    end
+
+    # Missing lenses: puffs that lack common lenses (prioritize flow and test)
+    priority_lenses = ["flow", "test", "contract"]
+
+    missing_lenses =
+      priority_lenses
+      |> Enum.map(fn lens ->
+        without =
+          index.puffs
+          |> Enum.reject(fn puff -> Map.has_key?(puff.lenses, lens) end)
+          |> Enum.reject(&Palace.Puff.stub?(&1, @stub_threshold))
+
+        {lens, without}
+      end)
+      |> Enum.reject(fn {_, without} -> without == [] end)
+
+    if missing_lenses != [] do
+      Enum.each(missing_lenses, fn {lens, without} ->
+        IO.puts(
+          "  Add #{lens} lens (#{length(without)} puffs without, highest-attachment first):"
+        )
+
+        without
+        |> Enum.sort_by(fn puff -> -Map.get(attachment_scores, puff.id, 0) end)
+        |> Enum.take(10)
+        |> Enum.each(fn puff ->
+          refs = Map.get(attachment_scores, puff.id, 0)
+          suffix = if refs > 0, do: " (#{refs} refs)", else: ""
+          IO.puts("    #{puff.id}#{suffix}")
+        end)
+
+        if length(without) > 10, do: IO.puts("    ... and #{length(without) - 10} more")
+      end)
+
       IO.puts("")
     end
 
@@ -942,6 +1011,166 @@ defmodule Palace.CLI do
 
   defp ingest_check(errors, true, msg), do: [msg | errors]
   defp ingest_check(errors, false, _msg), do: errors
+
+  # -- update --
+
+  @header_fields ~w(subject parent relates pass model concepts)
+  @lens_fields ~w(spec impl contract test flow)
+  @section_fields @lens_fields ++ ~w(gap notes)
+  @updatable_fields @header_fields ++ @section_fields
+
+  defp cmd_update([]) do
+    IO.puts(:stderr, "Usage: palace update <puff-id> <field> < content")
+    IO.puts(:stderr, "Fields: #{Enum.join(@updatable_fields, ", ")}")
+  end
+
+  defp cmd_update([_id]) do
+    cmd_update([])
+  end
+
+  defp cmd_update([id, field | _]) do
+    cond do
+      field not in @updatable_fields ->
+        IO.puts(:stderr, "Unknown field: #{field}")
+        IO.puts(:stderr, "Updatable fields: #{Enum.join(@updatable_fields, ", ")}")
+
+      field == "id" ->
+        IO.puts(:stderr, "Cannot update id (use a new puff instead)")
+
+      true ->
+        path = Path.join(Palace.puffs_dir(), "#{id}.puff")
+
+        case Palace.Puff.parse(path) do
+          {:ok, puff} ->
+            content = IO.read(:stdio, :eof) |> String.trim()
+            update_puff_field(puff, field, content, path)
+
+          {:error, _} ->
+            IO.puts(:stderr, "Puff not found: #{id}")
+        end
+    end
+  end
+
+  defp update_puff_field(puff, field, content, path) do
+    updated = apply_field_update(puff, field, content)
+    errors = update_validate(updated, field)
+
+    if errors != [] do
+      Enum.each(errors, &IO.puts(:stderr, "  error: #{&1}"))
+      IO.puts(:stderr, "Update rejected.")
+    else
+      # Archive before overwriting
+      if File.exists?(path) do
+        history_dir = Path.join(Palace.puffs_dir(), "history")
+        File.mkdir_p!(history_dir)
+        version = next_history_version(history_dir, puff.id)
+        history_path = Path.join(history_dir, "#{puff.id}.#{version}.puff")
+        File.cp!(path, history_path)
+        IO.puts("archived → history/#{puff.id}.#{version}.puff")
+      end
+
+      File.write!(path, Palace.Puff.to_string(updated))
+      Palace.Trace.log_update(Palace.Puff.filename(puff), field)
+      IO.puts("ok #{Palace.Puff.filename(puff)} [#{field}]")
+    end
+  end
+
+  defp apply_field_update(puff, field, content) when field in @header_fields do
+    case field do
+      "subject" -> %{puff | subject: content}
+      "parent" -> %{puff | parents: parse_csv(content)}
+      "relates" -> %{puff | relates: parse_csv(content)}
+      "pass" -> %{puff | pass: parse_int_or(content, puff.pass)}
+      "model" -> %{puff | model: content}
+      "concepts" -> %{puff | concepts: parse_csv(content)}
+    end
+  end
+
+  defp apply_field_update(puff, "gap", content) do
+    {conflicts, missing} = Palace.Puff.classify_gaps(content)
+    %{puff | gap: content, conflicts: conflicts, missing: missing}
+  end
+
+  defp apply_field_update(puff, "notes", content) do
+    %{puff | notes: content}
+  end
+
+  defp apply_field_update(puff, field, content) when field in @lens_fields do
+    # Parse the lens content: text lines + @ attributions
+    lines = String.split(content, "\n")
+
+    {text_lines, sources} =
+      Enum.reduce(lines, {[], []}, fn line, {text, srcs} ->
+        trimmed = String.trim(line)
+
+        if String.starts_with?(trimmed, "@ ") do
+          src = String.trim_leading(trimmed, "@ ")
+          {text, srcs ++ [src]}
+        else
+          {text ++ [String.trim(line)], srcs}
+        end
+      end)
+
+    text = text_lines |> Enum.join("\n") |> String.trim()
+    lens = %{text: text, sources: sources}
+    %{puff | lenses: Map.put(puff.lenses, field, lens)}
+  end
+
+  defp update_validate(puff, field) when field in @lens_fields do
+    lens = Map.get(puff.lenses, field)
+    errors = []
+
+    lines =
+      lens.text |> String.split("\n") |> Enum.count(&(String.trim(&1) != ""))
+
+    errors =
+      if lines < @min_lines_per_lens do
+        [
+          "#{field}: only #{lines} lines (minimum #{@min_lines_per_lens}). " <>
+            "Write a real summary or omit the lens entirely"
+          | errors
+        ]
+      else
+        errors
+      end
+
+    errors =
+      if lens.sources == [] do
+        ["#{field}: missing @ source attribution" | errors]
+      else
+        errors
+      end
+
+    invalid =
+      Enum.filter(lens.sources, &(Palace.Puff.normalize_source_path(&1) == nil))
+
+    if invalid != [] do
+      ["#{field}: invalid @ source (not a file path): #{Enum.join(invalid, ", ")}" | errors]
+    else
+      errors
+    end
+  end
+
+  defp update_validate(puff, "subject") do
+    if puff.subject == "", do: ["subject cannot be empty"], else: []
+  end
+
+  defp update_validate(puff, "concepts") do
+    if puff.concepts == [], do: ["concepts cannot be empty"], else: []
+  end
+
+  defp update_validate(_puff, _field), do: []
+
+  defp parse_csv(str) do
+    str |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
+  end
+
+  defp parse_int_or(str, default) do
+    case Integer.parse(str) do
+      {n, _} -> n
+      :error -> default
+    end
+  end
 
   # -- dot --
 

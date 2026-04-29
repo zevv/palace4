@@ -46,7 +46,7 @@ defmodule Palace.Puff do
           context: [String.t()]
         }
 
-  @known_lenses ~w(spec impl contract test)
+  @known_lenses ~w(spec impl contract test flow)
 
   @doc "Ordered list of recognized lens names."
   @spec known_lenses() :: [String.t()]
@@ -221,6 +221,56 @@ defmodule Palace.Puff do
   end
 
   @doc """
+  All source references across all lenses, parsed into `{path, ranges}` tuples.
+  Each range is `{from, to}` (1-indexed, inclusive). Sources without line ranges
+  return an empty range list. Non-path attributions are rejected.
+  """
+  @spec all_source_refs(t()) :: [{String.t(), [{pos_integer(), pos_integer()}]}]
+  def all_source_refs(%__MODULE__{} = puff) do
+    puff
+    |> all_sources()
+    |> Enum.map(&parse_source_ref/1)
+    |> Enum.reject(&is_nil/1)
+  end
+
+  @doc """
+  Parse a raw `@ ...` attribution into `{path, ranges}`.
+  Returns nil for non-path attributions.
+
+  ## Examples
+
+      iex> Palace.Puff.parse_source_ref("lib/foo.ex:15-80")
+      {"lib/foo.ex", [{15, 80}]}
+
+      iex> Palace.Puff.parse_source_ref("lib/foo.ex:1-70, 100-399")
+      {"lib/foo.ex", [{1, 70}, {100, 399}]}
+
+      iex> Palace.Puff.parse_source_ref("lib/foo.ex")
+      {"lib/foo.ex", []}
+  """
+  @spec parse_source_ref(String.t()) :: {String.t(), [{pos_integer(), pos_integer()}]} | nil
+  def parse_source_ref(raw) do
+    cleaned = raw |> String.replace(~r/\s*\(.*\)\s*$/, "") |> String.trim()
+
+    {path, ranges} =
+      case Regex.run(~r/^(.+?):([\d,\s-]+)$/, cleaned) do
+        [_, path, range_str] ->
+          ranges =
+            Regex.scan(~r/(\d+)-(\d+)/, range_str)
+            |> Enum.map(fn [_, from, to] ->
+              {String.to_integer(from), String.to_integer(to)}
+            end)
+
+          {path, ranges}
+
+        nil ->
+          {cleaned, []}
+      end
+
+    if valid_source_path?(path), do: {path, ranges}
+  end
+
+  @doc """
   Normalize a raw `@ ...` attribution to a bare file path.
   Returns nil for non-path attributions.
   """
@@ -234,13 +284,12 @@ defmodule Palace.Puff do
       |> String.replace(~r/:[\d,\s-]+$/, "")
       |> String.trim()
 
-    # must look like a file path (contains / or has a recognized extension)
-    if String.contains?(cleaned, "/") or
-         Regex.match?(~r/\.(ex|exs|md|yaml|yml|json|toml|heex|leex|eex|livemd|txt)$/, cleaned) do
-      cleaned
-    else
-      nil
-    end
+    if valid_source_path?(cleaned), do: cleaned
+  end
+
+  defp valid_source_path?(path) do
+    String.contains?(path, "/") or
+      Regex.match?(~r/\.(ex|exs|md|yaml|yml|json|toml|heex|leex|eex|livemd|txt)$/, path)
   end
 
   # -- parsing --
@@ -377,9 +426,14 @@ defmodule Palace.Puff do
     {text_lines, sources}
   end
 
-  defp classify_gaps(nil), do: {0, 0}
+  @doc """
+  Count CONFLICT and MISSING lines in a gap string.
+  Returns `{conflicts, missing}`.
+  """
+  @spec classify_gaps(String.t() | nil) :: {non_neg_integer(), non_neg_integer()}
+  def classify_gaps(nil), do: {0, 0}
 
-  defp classify_gaps(gap) do
+  def classify_gaps(gap) do
     lines = String.split(gap, "\n")
 
     Enum.reduce(lines, {0, 0}, fn line, {c, m} ->

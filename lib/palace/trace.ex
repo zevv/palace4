@@ -52,6 +52,11 @@ defmodule Palace.Trace do
     write("REJECT #{filename} #{reasons}")
   end
 
+  @spec log_update(String.t(), String.t()) :: :ok
+  def log_update(filename, field) do
+    write("UPDATE #{filename} field=#{field}")
+  end
+
   @spec log_restart(String.t()) :: :ok
   def log_restart(model), do: write("RESTART model=#{model}")
 
